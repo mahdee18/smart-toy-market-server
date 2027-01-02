@@ -9,6 +9,9 @@ require("dotenv").config();
 const app = express();
 const port = process.env.PORT || 4000;
 
+// Required behind Vercel / reverse proxies for accurate rate-limiting & IPs
+app.set("trust proxy", 1);
+
 // ---------- Config ----------
 const DB_NAME = process.env.DB_NAME || "educational-toys";
 const COLLECTION_NAME = process.env.COLLECTION_NAME || "toys-item";
@@ -45,13 +48,12 @@ app.use(helmet());
 app.use(
   cors({
     origin: (origin, callback) => {
-      // Allow server-to-server / curl / same-origin or when allowlist is empty
       if (!origin || ALLOWED_ORIGINS.length === 0 || ALLOWED_ORIGINS.includes(origin)) {
         return callback(null, true);
       }
       return callback(new Error("CORS policy blocked this origin"));
     },
-    methods: ["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allowedHeaders: ["Content-Type", "Authorization"],
   })
 );
@@ -64,6 +66,7 @@ const apiLimiter = rateLimit({
   legacyHeaders: false,
   message: { message: "Too many requests, please try again later." },
 });
+
 const writeLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
   max: 60,
@@ -71,6 +74,7 @@ const writeLimiter = rateLimit({
   legacyHeaders: false,
   message: { message: "Too many write operations, please slow down." },
 });
+
 app.use(apiLimiter);
 
 // ---------- Cached Singleton MongoDB Connection (Serverless-Safe) ----------
@@ -174,7 +178,6 @@ const SORT_MAP = {
   newest: { createdAt: -1 },
 };
 
-// Normalize legacy string prices/ratings cleanly
 function normalizeToy(doc) {
   return {
     ...doc,
@@ -192,15 +195,18 @@ app.get("/", (_req, res) => {
 app.get(
   "/health",
   asyncHandler(async (_req, res) => {
-    const collection = await getToysCollection();
-    await collection.databaseName;
+    await getToysCollection();
     await cachedClient.db("admin").command({ ping: 1 });
-    res.json({ ok: true, db: DB_NAME, authRequired: REQUIRE_AUTH, timestamp: new Date().toISOString() });
+    res.json({
+      ok: true,
+      db: DB_NAME,
+      authRequired: REQUIRE_AUTH,
+      timestamp: new Date().toISOString(),
+    });
   })
 );
 
-// GET /alltoys — Returns plain array by default (backward compatible)
-// Supports ?q=&category=&sort=&page=&limit= for server-side filtering/pagination
+// GET /alltoys — Edge-cached default array + optional ?q=&category=&sort=&page=&limit=
 app.get(
   "/alltoys",
   asyncHandler(async (req, res) => {
@@ -222,7 +228,6 @@ app.get(
 
     const sortStage = SORT_MAP[sort] || { _id: -1 };
 
-    // Opt-in pagination when ?page= is supplied
     if (page !== undefined) {
       const safePage = Math.max(1, parseInt(page, 10) || 1);
       const safeLimit = Math.min(100, Math.max(1, parseInt(limit, 10) || 12));
@@ -245,6 +250,12 @@ app.get(
     }
 
     const items = await collection.find(filter).sort(sortStage).toArray();
+
+    // Serve unfiltered catalog from Vercel Edge CDN for fast loads
+    if (!q && !category && !sort) {
+      res.setHeader("Cache-Control", "public, s-maxage=60, stale-while-revalidate=300");
+    }
+
     res.json(items.map(normalizeToy));
   })
 );
@@ -265,7 +276,6 @@ app.post(
 
     const payload = {
       ...parsed.data,
-      // Lock email to verified user when auth is enabled
       email: req.user?.email || parsed.data.email,
       createdAt: new Date(),
       updatedAt: new Date(),
